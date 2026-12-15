@@ -408,6 +408,7 @@ function scheduleMidnightReset(){
   setTimeout(async () => {
     lastCheckedDay = getTaiwanMMDD().str;
     invalidateCache();
+    localStorage.removeItem('macu_backup_orders');
     await fetchOrdersFromSheet(true);
     if(document.getElementById('page-admin').classList.contains('active')) renderAdmin();
     if(document.getElementById('page-payment').classList.contains('active')) renderPayment();
@@ -422,6 +423,7 @@ document.addEventListener('visibilitychange', () => {
     if(curDay !== lastCheckedDay){
       lastCheckedDay = curDay;
       invalidateCache();
+      localStorage.removeItem('macu_backup_orders');
       if(document.getElementById('page-admin').classList.contains('active')) renderAdmin();
       if(document.getElementById('page-payment').classList.contains('active')) renderPayment();
     }
@@ -429,30 +431,47 @@ document.addEventListener('visibilitychange', () => {
 });
 // ================================================
 
-async function fetchWithTimeout(url, options={}, ms=35000, retries=1){
+async function fetchWithTimeout(url, options={}, ms=20000, retries=2){
   for(let i = 0; i <= retries; i++){
     const controller = new AbortController();
     const timer = setTimeout(()=>controller.abort(), ms);
     try{
-      const res = await fetch(url, {...options, signal:controller.signal});
+      const res = await fetch(url, {
+        redirect: 'follow',
+        ...options,
+        signal: controller.signal
+      });
       clearTimeout(timer);
       if(!res.ok) throw new Error(`HTTP ${res.status}`);
       return res;
     }catch(err){
       clearTimeout(timer);
       if(i === retries) throw err;
-      await new Promise(r => setTimeout(r, 1200));
+      await new Promise(r => setTimeout(r, 800 * (i + 1)));
     }
   }
 }
 
-let cachedOrders = null, lastFetch = 0;
+let cachedOrders = null, lastFetch = 0, inflightPromise = null;
 const CACHE_TTL = 15000;
 function invalidateCache(){ cachedOrders=null; lastFetch=0; }
+function saveBackupOrders(list){
+  try{ localStorage.setItem('macu_backup_orders', JSON.stringify({ day: getTaiwanMMDD().str, list })); }catch{}
+}
+function loadBackupOrders(){
+  try{
+    const raw = JSON.parse(localStorage.getItem('macu_backup_orders') || 'null');
+    if(raw && raw.day === getTaiwanMMDD().str && Array.isArray(raw.list)) return raw.list;
+  }catch{}
+  return null;
+}
 function updateCachedOrder(id, changes){
   if(!cachedOrders) return;
   const idx = cachedOrders.findIndex(o=>String(o.id)===String(id));
-  if(idx!==-1) cachedOrders[idx]={...cachedOrders[idx],...changes};
+  if(idx!==-1){
+    cachedOrders[idx]={...cachedOrders[idx],...changes};
+    saveBackupOrders(cachedOrders);
+  }
 }
 
 async function fetchOrdersFromSheet(force=false){
@@ -463,47 +482,64 @@ async function fetchOrdersFromSheet(force=false){
     invalidateCache();
   }
   if(!force && cachedOrders && (now - lastFetch < CACHE_TTL)) return [...cachedOrders];
-  const reqUrl = GAS_URL + (GAS_URL.includes('?') ? '&' : '?') + 't=' + now;
-  const res = await fetchWithTimeout(reqUrl, {}, 35000);
-  const data = await res.json();
-  
-  const rawList = Array.isArray(data) ? data : (data.orders || []);
-  const todayRaw = [];
-  const oldRaw = [];
-  rawList.forEach(item => {
-    if(isOrderFromToday(item)) todayRaw.push(item);
-    else oldRaw.push(item);
-  });
+  if(!force && inflightPromise) return inflightPromise;
 
-  // 偵測到非今日的舊訂單時，自動從後端刪除
-  if(oldRaw.length > 0){
-    if(todayRaw.length === 0){
-      fetchWithTimeout(GAS_URL, {method:'POST', body:JSON.stringify({action:'clearAll'})}, 35000).catch(()=>{});
-    } else {
-      oldRaw.forEach(oldItem => {
-        const oldId = oldItem.id || oldItem.ID;
-        if(oldId) fetchWithTimeout(GAS_URL, {method:'POST', body:JSON.stringify({action:'delete', id:oldId})}, 35000).catch(()=>{});
+  inflightPromise = (async () => {
+    try{
+      const reqUrl = GAS_URL + (GAS_URL.includes('?') ? '&' : '?') + 't=' + Date.now();
+      const res = await fetchWithTimeout(reqUrl, {}, 20000, 2);
+      const text = await res.text();
+      let data;
+      try{
+        data = JSON.parse(text);
+      }catch(parseErr){
+        throw new Error('AUTH_OR_FORMAT');
+      }
+
+      const rawList = Array.isArray(data) ? data : (data.orders || []);
+      const todayRaw = [];
+      const oldRaw = [];
+      rawList.forEach(item => {
+        if(isOrderFromToday(item)) todayRaw.push(item);
+        else oldRaw.push(item);
       });
+
+      if(oldRaw.length > 0 && todayRaw.length === 0){
+        fetchWithTimeout(GAS_URL, {method:'POST', body:JSON.stringify({action:'clearAll'})}, 20000, 0).catch(()=>{});
+      }
+
+      cachedOrders = todayRaw.map(item => ({
+        id: String(item.id || item.ID || Date.now()),
+        name: String(item.name || item['姓名'] || ''),
+        cls: String(item.cls || item.className || item['班級'] || ''),
+        drinkName: String(item.drinkName || item.drink || item['飲料'] || ''),
+        size: String(item.size || item['杯型'] || '大杯'),
+        price: Number(item.price || item['價格'] || 0),
+        sugar: String(item.sugar || item['糖度'] || ''),
+        ice: String(item.ice || item['冰量'] || ''),
+        topping: String(item.topping || item.toppings || item['加料'] || '不加料'),
+        note: String(item.note || item['備註'] || ''),
+        paid: (item.paid === true || item.paid === '已付' || item['付款'] === '已付'),
+        time: String(item.time || item['時間'] || '')
+      }));
+
+      lastFetch = Date.now();
+      saveBackupOrders(cachedOrders);
+      return [...cachedOrders];
+    }catch(err){
+      const backup = loadBackupOrders();
+      if(backup){
+        cachedOrders = backup;
+        showToast('⚠️ 雲端回應較慢，先顯示暫存訂單', '#E8A020');
+        return [...backup];
+      }
+      throw err;
+    }finally{
+      inflightPromise = null;
     }
-  }
-  
-  cachedOrders = todayRaw.map(item => ({
-    id: String(item.id || item.ID || Date.now()),
-    name: String(item.name || item['姓名'] || ''),
-    cls: String(item.cls || item.className || item['班級'] || ''),
-    drinkName: String(item.drinkName || item.drink || item['飲料'] || ''),
-    size: String(item.size || item['杯型'] || '大杯'),
-    price: Number(item.price || item['價格'] || 0),
-    sugar: String(item.sugar || item['糖度'] || ''),
-    ice: String(item.ice || item['冰量'] || ''),
-    topping: String(item.topping || item.toppings || item['加料'] || '不加料'),
-    note: String(item.note || item['備註'] || ''),
-    paid: (item.paid === true || item.paid === '已付' || item['付款'] === '已付'),
-    time: String(item.time || item['時間'] || '')
-  }));
-  
-  lastFetch = now;
-  return [...cachedOrders];
+  })();
+
+  return inflightPromise;
 }
 
 function updatePaidUI(id, paid){
@@ -521,7 +557,7 @@ async function syncPaidStatus(id, paid){
   updateCachedOrder(id, {paid});
   updatePaidUI(id, paid);
   try{
-    await fetchWithTimeout(GAS_URL,{method:'POST',body:JSON.stringify({action:'setPaid',id,paid})},35000);
+    await fetchWithTimeout(GAS_URL,{method:'POST',body:JSON.stringify({action:'setPaid',id,paid})},20000,1);
     showToast(paid?'✅ 已標記收款':'⏺ 已取消收款','#27AE60');
     if(cachedOrders && document.getElementById('page-admin').classList.contains('active')) renderTotals(cachedOrders);
     if(document.getElementById('page-payment').classList.contains('active')) renderPayment();
@@ -539,7 +575,10 @@ async function renderPayment(){
   try {
     orders = await fetchOrdersFromSheet();
   } catch(e){
-    box.innerHTML = `<div style="text-align:center;padding:40px;color:#C0392B;cursor:pointer;" onclick="renderPayment()">⚠️ 連線逾時，點擊重試</div>`;
+    const msg = e.message === 'AUTH_OR_FORMAT'
+      ? '⚠️ Apps Script 權限未設為「所有人」，點擊重試'
+      : '⚠️ 連線逾時，點擊重試';
+    box.innerHTML = `<div style="text-align:center;padding:40px;color:#C0392B;cursor:pointer;" onclick="renderPayment()">${msg}</div>`;
     return;
   }
 
@@ -627,7 +666,7 @@ function toggleOrdering(open){ requireAuth(open?'輸入密碼開啟點餐':'輸�
   fetch(GAS_URL,{method:'POST',body:JSON.stringify({action:'setStatus',open})}).catch(()=>{});
 }); if(!adminUnlocked) document.getElementById('orderToggle').checked = !open; }
 function applyOrderingState(open){ document.getElementById('toggleLabel').textContent=open?'接單中':'已截止'; document.getElementById('orderToggle').checked=open; document.getElementById('orderClosed').style.display=open?'none':'block'; document.getElementById('submitBtn').style.display=open?'block':'none'; }
-function loadOrderingState(){ fetchWithTimeout(GAS_URL+'?action=getStatus',{},35000).then(r=>r.json()).then(d=>{ applyOrderingState(d.open!==false); }).catch(()=>{}); }
+function loadOrderingState(){ fetchWithTimeout(GAS_URL+'?action=getStatus',{},20000,1).then(r=>r.json()).then(d=>{ applyOrderingState(d.open!==false); }).catch(()=>{}); }
 
 setInterval(loadOrderingState, 45000);
 
@@ -763,7 +802,7 @@ function submitOrder(){
   };
   
   showToast('⏳ 訂單傳送中...','#333');
-  fetchWithTimeout(GAS_URL,{method:'POST',body:JSON.stringify({...order,action:'add'})},35000)
+  fetchWithTimeout(GAS_URL,{method:'POST',body:JSON.stringify({...order,action:'add'})},20000,2)
     .then(()=>{ invalidateCache(); showToast('✅ 訂單送出成功'); })
     .catch(()=>{ showToast('⚠️ 伺服器忙碌，請告知股長確認','#E8A020'); });
 
@@ -826,7 +865,10 @@ async function renderAdmin(){
   try {
     orders = await fetchOrdersFromSheet();
   } catch(e){
-    document.getElementById('ordersList').innerHTML = `<div style="text-align:center;padding:40px;color:#C0392B;cursor:pointer;" onclick="renderAdmin()">⚠️ 連線逾時，點擊重試</div>`;
+    const msg = e.message === 'AUTH_OR_FORMAT'
+      ? '⚠️ Apps Script 權限未設為「所有人」，點擊重試'
+      : '⚠️ 連線逾時，點擊重試';
+    document.getElementById('ordersList').innerHTML = `<div style="text-align:center;padding:40px;color:#C0392B;cursor:pointer;" onclick="renderAdmin()">${msg}</div>`;
     return;
   }
   renderTotals(orders);
@@ -905,7 +947,7 @@ window.togglePaid = (id, isChecked) => {
 
 window.deleteOrder = (id) => {
   requireAuth('請輸入密碼刪除訂單',()=>{
-    fetchWithTimeout(GAS_URL,{method:'POST',body:JSON.stringify({action:'delete',id})},35000).then(()=>{
+    fetchWithTimeout(GAS_URL,{method:'POST',body:JSON.stringify({action:'delete',id})},20000,1).then(()=>{
       invalidateCache();
       if(document.getElementById('page-admin').classList.contains('active')) renderAdmin();
       if(document.getElementById('page-payment').classList.contains('active')) renderPayment();
@@ -928,8 +970,9 @@ function clearOrders(){
       },3000);
       return;
     }
-    fetchWithTimeout(GAS_URL,{method:'POST',body:JSON.stringify({action:'clearAll'})},35000).then(()=>{
+    fetchWithTimeout(GAS_URL,{method:'POST',body:JSON.stringify({action:'clearAll'})},20000,1).then(()=>{
       invalidateCache();
+      localStorage.removeItem('macu_backup_orders');
       renderAdmin();
       renderPayment();
       showToast('已清除');
